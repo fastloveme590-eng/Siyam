@@ -117,7 +117,7 @@ const checkTimeAndSendMessage = async() => {
   }).split(',').pop().trim(); 
   // const attachment = await global.utils.getStreamFromURL(timerData[currentTime].url);
   
-    if (timerData[currentTime]) global.GoatBot.config.whiteListModeThread.whiteListThreadIds.forEach(async threadID => await api.sendMessage({body: timerData[currentTime].message/*, attachment*/}, threadID)); 
+    if (!global.siyamCallOnly && timerData[currentTime]) global.GoatBot.config.whiteListModeThread.whiteListThreadIds.forEach(async threadID => await api.sendMessage({body: timerData[currentTime].message/*, attachment*/}, threadID)); 
     setTimeout(checkTimeAndSendMessage, 1200 - new Date().getMilliseconds()); 
    }; 
   checkTimeAndSendMessage();

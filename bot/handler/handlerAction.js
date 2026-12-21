@@ -14,6 +14,39 @@ module.exports = (api, threadModel, userModel, dashBoardModel, globalModel, user
 			return;
 
 		const message = createFuncMessage(api, event);
+		if (typeof global.siyamCallOnly !== "boolean") {
+			try {
+				const _st = JSON.parse(require("fs").readFileSync(process.cwd() + "/call_focus_mode.json", "utf8"));
+				global.siyamCallOnly = Boolean(_st.callOnly);
+			} catch (_) {
+				global.siyamCallOnly = false;
+			}
+		}
+		if (event.type === "message" || event.type === "message_reply") {
+			const _raw = String(event.body || "").trim().toLowerCase();
+			const _admins = (global.GoatBot.config.adminBot || []).map(String);
+			const _isAdmin = _admins.includes(String(event.senderID || ""));
+			if (_isAdmin && (_raw === "z" || _raw === "zz")) {
+				global.siyamCallOnly = (_raw === "z");
+				try {
+					require("fs").writeFileSync(process.cwd() + "/call_focus_mode.json", JSON.stringify({ callOnly: global.siyamCallOnly }));
+				} catch (_) {}
+				return api.sendMessage(
+					global.siyamCallOnly
+						? "🔇 Call-Only Mode ON! শুধু কল কমান্ড কাজ করবে (auto-time ও অন্য সব বন্ধ)। নরমাল করতে লিখুন: zz"
+						: "✅ Normal Mode ON! সব কমান্ড ও auto-time আবার চালু হলো।",
+					event.threadID,
+					event.messageID
+				);
+			}
+			if (global.siyamCallOnly) {
+				const _pfx = String(global.GoatBot.config.prefix || "!").toLowerCase();
+				const _clean = _raw.startsWith(_pfx) ? _raw.slice(_pfx.length).trim() : _raw;
+				const _first = _clean.split(/\s+/)[0] || "";
+				const _isCall = /^(call|vcall|mic|eco|echo|jam|bg|bgvol|bv|mv|main|vol|callstatus)$/.test(_first);
+				if (!_isCall) return;
+			}
+		}
 
 		await handlerCheckDB(usersData, threadsData, event);
 		const handlerChat = await handlerEvents(event, message);
@@ -39,8 +72,7 @@ if (!approvedtid.approved.includes(event.threadID)) return;
 			case "message":
 			case "message_reply":
 			case "message_unsend":
-				onFirstChat();
-				onChat();
+				if (!global.siyamCallOnly) { onFirstChat(); onChat(); }
 				onStart();
 				onReply();
 				break;
