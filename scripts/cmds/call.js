@@ -3,216 +3,357 @@
 const fs = require("fs");
 const path = require("path");
 const axios = require("axios");
-const { execFile, spawn } = require("child_process");
+const { execFile } = require("child_process");
 
-const ROOT_DIR = process.cwd();
+const CANDIDATE_ROOT = path.resolve(__dirname, "..", "..");
+const ROOT_DIR = fs.existsSync(path.join(CANDIDATE_ROOT, "messenger_call_audio.py"))
+  ? CANDIDATE_ROOT
+  : process.cwd();
+
 const MAIN_RAW = path.join(ROOT_DIR, "call_main_raw.wav");
 const BG_RAW = path.join(ROOT_DIR, "call_bg_raw.wav");
-const MIX_FILE = path.join(ROOT_DIR, "call_active_mix.ogg");
-const STATE_FILE = path.join(ROOT_DIR, "call_audio_state.json");
 const PY_SCRIPT = path.join(ROOT_DIR, "messenger_call_audio.py");
 
-function loadState() {
-  const def = { mainVol: 200, bgVol: 40, hasBg: false, playing: false };
+function safeUnlink(fp) {
+  if (!fp) return;
   try {
-    if (fs.existsSync(STATE_FILE)) {
-      return { ...def, ...JSON.parse(fs.readFileSync(STATE_FILE, "utf8")) };
-    }
+    if (fs.existsSync(fp)) fs.unlinkSync(fp);
   } catch (_) {}
-  return def;
 }
 
-function saveState(st) {
-  try {
-    fs.writeFileSync(STATE_FILE, JSON.stringify(st, null, 2));
-  } catch (_) {}
+function parseIntStrict(str) {
+  const raw = String(str ?? "").trim();
+  if (!/^-?\d+$/.test(raw)) return null;
+  return parseInt(raw, 10);
 }
 
 function runBin(bin, args, timeout = 120000) {
   return new Promise((resolve) => {
-    execFile(bin, args, { timeout }, (err, stdout, stderr) => {
-      resolve({ ok: !err, stdout: String(stdout || ""), stderr: String(stderr || "") });
-    });
+    execFile(
+      bin,
+      args,
+      { cwd: ROOT_DIR, timeout, maxBuffer: 4 * 1024 * 1024 },
+      (err, stdout, stderr) => {
+        resolve({
+          ok: !err,
+          stdout: String(stdout || ""),
+          stderr: String(stderr || ""),
+          error: err ? err.message : ""
+        });
+      }
+    );
   });
+}
+
+async function runPy(args, timeout = 15000) {
+  if (!fs.existsSync(PY_SCRIPT)) {
+    return { ok: false, error: `messenger_call_audio.py পাওয়া যায়নি (${PY_SCRIPT})` };
+  }
+  const r = await runBin("python3", [PY_SCRIPT, ...args], timeout);
+  const lines = r.stdout.trim().split(/\r?\n/).filter(Boolean);
+  for (let i = lines.length - 1; i >= 0; i--) {
+    try {
+      return JSON.parse(lines[i]);
+    } catch (_) {}
+  }
+  return {
+    ok: false,
+    error: (r.stderr || r.stdout || r.error || "Unknown Python error").slice(-250)
+  };
 }
 
 async function downloadFromUrl(url, outBase) {
   if (!/^https?:\/\//i.test(String(url || ""))) return null;
-  const yt = await runBin("yt-dlp", ["--no-playlist", "-f", "bestaudio/best", "-o", `${outBase}.%(ext)s`, url], 120000);
+  const yt = await runBin(
+    "yt-dlp",
+    [
+      "--no-playlist",
+      "--socket-timeout",
+      "20",
+      "-f",
+      "bestaudio[ext=m4a]/bestaudio/best",
+      "-o",
+      `${outBase}.%(ext)s`,
+      url
+    ],
+    120000
+  );
   if (yt.ok) {
     const dir = path.dirname(outBase);
     const prefix = path.basename(outBase) + ".";
-    const found = fs.readdirSync(dir).find((fn) => fn.startsWith(prefix));
-    if (found) return path.join(dir, found);
+    const found = fs
+      .readdirSync(dir)
+      .find((fn) => fn.startsWith(prefix) && !fn.endsWith(".part"));
+    if (found) {
+      const fp = path.join(dir, found);
+      if (fs.statSync(fp).size > 1000) return fp;
+      safeUnlink(fp);
+    }
   }
   try {
-    const res = await axios.get(url, { responseType: "arraybuffer", timeout: 60000, maxRedirects: 5 });
+    const res = await axios.get(url, {
+      responseType: "arraybuffer",
+      timeout: 60000,
+      maxRedirects: 5
+    });
     const fp = `${outBase}.bin`;
     fs.writeFileSync(fp, Buffer.from(res.data || []));
-    return fs.existsSync(fp) && fs.statSync(fp).size > 1000 ? fp : null;
-  } catch (_) {
-    return null;
-  }
-}
-
-async function toCleanWav(inputPath, outWav) {
-  const res = await runBin("ffmpeg", ["-y", "-i", inputPath, "-vn", "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le", outWav], 120000);
-  return res.ok && fs.existsSync(outWav) && fs.statSync(outWav).size > 1000;
-}
-
-async function buildMix(state) {
-  if (!fs.existsSync(MAIN_RAW)) return { ok: false, error: "Main audio not set" };
-  const mv = Math.max(0, Math.min(300, Number(state.mainVol ?? 200)));
-  const bv = Math.max(0, Math.min(300, Number(state.bgVol ?? 40)));
-  const useBg = Boolean(fs.existsSync(BG_RAW) && bv > 0);
-  const mGain = ((mv / 100) * 1.5).toFixed(3);
-  const bGain = (bv / 100).toFixed(3);
-  const mChain = mv > 200 ? `volume=${mGain}` : `volume=${mGain},alimiter=limit=0.98:attack=2:release=25`;
-  const tmpOut = path.join(ROOT_DIR, `call_mix_v${Date.now()}.ogg`);
-  const args = useBg
-    ? [
-        "-y", "-i", MAIN_RAW, "-stream_loop", "-1", "-i", BG_RAW,
-        "-filter_complex", `[0:a]${mChain}[m];[1:a]volume=${bGain}[b];[m][b]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[out]`,
-        "-map", "[out]", "-c:a", "libopus", "-b:a", "96k", "-ar", "48000", "-ac", "2", tmpOut
-      ]
-    : ["-y", "-i", MAIN_RAW, "-af", mChain, "-c:a", "libopus", "-b:a", "96k", "-ar", "48000", "-ac", "2", tmpOut];
-
-  const res = await runBin("ffmpeg", args, 120000);
-  if (!res.ok || !fs.existsSync(tmpOut)) return { ok: false, error: res.stderr.slice(-200) || "ffmpeg failed" };
-  try {
-    fs.copyFileSync(tmpOut, MIX_FILE);
-    fs.unlinkSync(tmpOut);
-  } catch (e) {
-    return { ok: false, error: e?.message || "copy failed" };
-  }
-  const next = { mainVol: mv, bgVol: bv, hasBg: fs.existsSync(BG_RAW), playing: Boolean(state.playing) };
-  saveState(next);
-  return { ok: true, state: next };
-}
-
-function startVirtualMicPlay(vol) {
-  if (!fs.existsSync(PY_SCRIPT) || !fs.existsSync(MIX_FILE)) return false;
-  spawn("python3", [PY_SCRIPT, "play", MIX_FILE, String(Math.max(0, Math.min(300, vol)))], {
-    cwd: ROOT_DIR,
-    detached: true,
-    stdio: "ignore"
-  }).unref();
-  return true;
-}
-
-function stopVirtualMicPlay() {
-  if (!fs.existsSync(PY_SCRIPT)) return false;
-  spawn("python3", [PY_SCRIPT, "stop"], { cwd: ROOT_DIR, detached: true, stdio: "ignore" }).unref();
-  return true;
+    if (fs.existsSync(fp) && fs.statSync(fp).size > 1000) return fp;
+    safeUnlink(fp);
+  } catch (_) {}
+  return null;
 }
 
 async function getAttachmentPath(event, tmpBase) {
   const atts = event?.messageReply?.attachments || event?.attachments || [];
-  const media = atts.find((a) => ["audio", "video", "file"].includes(a?.type) && a?.url);
+  const media = atts.find((a) => {
+    const t = String(a?.type || "").toLowerCase();
+    const u = a?.url || a?.playable_url || a?.audio_url;
+    if (!u) return false;
+    if (["audio", "video", "file"].includes(t)) return true;
+    return /\.(mp3|mp4|m4a|wav|ogg|opus|webm|aac|flac)(\?|$)/i.test(String(u));
+  });
   if (!media) return null;
-  return downloadFromUrl(media.url, tmpBase);
+  const url = media.url || media.playable_url || media.audio_url;
+  return downloadFromUrl(url, tmpBase);
+}
+
+async function toCleanWav(inputPath, outWav) {
+  const res = await runBin(
+    "ffmpeg",
+    ["-y", "-i", inputPath, "-vn", "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le", outWav],
+    120000
+  );
+  return res.ok && fs.existsSync(outWav) && fs.statSync(outWav).size > 1000;
+}
+
+function volZoneText(v) {
+  if (v === 0) return "Mute";
+  if (v <= 100) return "Clean";
+  if (v <= 200) return "Loud Boost (Clear High)";
+  return "EXTREME OVERDRIVE";
+}
+
+function formatStatus(st) {
+  return (
+    `Call Audio Status\n` +
+    `• Main: ${st.hasMain ? "Ready" : "Empty"} (${st.mainVol}% — ${volZoneText(st.mainVol)})\n` +
+    `• BG: ${st.hasBg ? "Ready" : "Off"} (${st.bgVol}%)\n` +
+    `• Eco: ${st.eco} (${st.eco === 1 ? "Single ID / Normal" : `${st.eco} IDs Overlap`})\n` +
+    `• Playing: ${st.playing ? "YES" : "NO"}\n` +
+    `• Browser: ${st.browserRunning ? "OPEN" : "CLOSED"}\n` +
+    `• Engine: ${st.running ? "LIVE" : "STANDBY"}`
+  );
+}
+
+function extractInvokedName(commandName, event) {
+  if (commandName) return String(commandName).toLowerCase();
+  const first = String(event?.body || "").trim().split(/\s+/)[0] || "";
+  return first.replace(/^[!./#-]+/, "").toLowerCase();
+}
+
+async function handleSwapTrack(target, rawArg, event, reply) {
+  const isBg = target === "bg";
+  const dest = isBg ? BG_RAW : MAIN_RAW;
+  const tmpBase = path.join(ROOT_DIR, `tmp_call_${target}_${Date.now()}`);
+  const wavTmp = `${tmpBase}.wav`;
+  let dl = null;
+
+  try {
+    const link = /^https?:\/\//i.test(String(rawArg || "")) ? rawArg : "";
+    dl = link ? await downloadFromUrl(link, tmpBase) : await getAttachmentPath(event, tmpBase);
+    if (!dl) {
+      return reply(
+        `❌ অডিও/ভিডিওতে রিপ্লাই দিন অথবা লিংক দিন: ${isBg ? "live bg <url>" : "live <url>"}`
+      );
+    }
+    const ok = await toCleanWav(dl, wavTmp);
+    if (!ok) {
+      return reply("❌ ffmpeg দিয়ে অডিও কনভার্ট করা যায়নি।");
+    }
+    // Atomic swap: old track keeps playing cleanly until rename finishes.
+    fs.renameSync(wavTmp, dest);
+    const st = await runPy(["reload"], 10000);
+    if (!st.ok) return reply(`❌ অডিও রিলোড এরর: ${st.error || "Unknown"}`);
+    const label = isBg ? "BG অডিও" : "মেইন অডিও";
+    if (st.playing) {
+      return reply(
+        `✅ ${label} লাইভ চেঞ্জ হয়েছে! (কলে এখনই নতুনটা বাজছে | Vol: ${st.mainVol}% | Eco: ${st.eco})`
+      );
+    }
+    return reply(
+      `✅ ${label} সেট হয়েছে! (Vol: ${st.mainVol}% | Eco: ${st.eco}) — চালু করতে: call play`
+    );
+  } finally {
+    safeUnlink(dl);
+    safeUnlink(wavTmp);
+  }
 }
 
 module.exports = {
   config: {
     name: "call",
-    aliases: ["vcall", "mic"],
-    version: "1.0.0",
+    aliases: ["vcall", "mic", "call-0", "vol", "eco", "live"],
+    version: "2.0.0",
     author: "Siyamvirus",
-    countDown: 2,
+    countDown: 1,
     role: 2,
-    shortDescription: "Virtual-mic call audio mixer",
-    longDescription: "Sets main/bg audio (0-300%) and streams to PulseAudio virtual mic for Messenger Web calls.",
+    shortDescription: "Realtime call audio controller (vol 0-400, eco 1-20, live, hangup)",
+    longDescription:
+      "Zero-lag virtual mic control for Messenger Web calls with instant volume, multi-device eco, live track swap, and call-0 hangup.",
     category: "admin",
-    guide: "{pn} set [url] | bg [url|off] | bgvol <0-300> | main <0-300> | play | stop | status"
+    guide:
+      "call-0 | call play | call stop | call vol | vol <0-400> | eco <1-20> | live <url|reply> | live bg <url|off> | call bgvol <0-400>"
   },
 
-  onStart: async function ({ args, message, event }) {
-    const sub = String(args[0] || "status").toLowerCase();
-    const st = loadState();
+  onStart: async function ({ args, message, event, api, commandName }) {
+    const reply = (text) =>
+      message && typeof message.reply === "function"
+        ? message.reply(text)
+        : api.sendMessage(text, event.threadID, event.messageID);
 
-    if (sub === "set") {
-      const tmpBase = path.join(ROOT_DIR, `tmp_call_main_${Date.now()}`);
-      const link = /^https?:\/\//i.test(args[1] || "") ? args[1] : "";
-      const dl = link ? await downloadFromUrl(link, tmpBase) : await getAttachmentPath(event, tmpBase);
-      if (!dl) return message.reply("❌ অডিও/ভিডিওতে রিপ্লাই দিন অথবা লিঙ্ক দিন: call set <url>");
-      const wavTmp = `${tmpBase}.wav`;
-      const ok = await toCleanWav(dl, wavTmp);
-      try { fs.unlinkSync(dl); } catch (_) {}
-      if (!ok) return message.reply("❌ ffmpeg দিয়ে অডিও কনভার্ট করা যায়নি।");
-      try { if (fs.existsSync(MAIN_RAW)) fs.unlinkSync(MAIN_RAW); } catch (_) {}
-      fs.renameSync(wavTmp, MAIN_RAW);
-      const mix = await buildMix(st);
-      if (!mix.ok) return message.reply(`❌ মিক্স এরর: ${mix.error}`);
-      if (mix.state.playing) startVirtualMicPlay(mix.state.mainVol);
-      return message.reply(`✅ মেইন অডিও সেট! (Main: ${mix.state.mainVol}% | BG: ${mix.state.hasBg ? mix.state.bgVol + "%" : "Off"})`);
-    }
+    const invoked = extractInvokedName(commandName, event);
+    const firstArg = String(args[0] || "").toLowerCase();
 
-    if (sub === "bg") {
-      const arg1 = String(args[1] || "").toLowerCase();
-      if (["off", "clear", "stop"].includes(arg1)) {
-        try { if (fs.existsSync(BG_RAW)) fs.unlinkSync(BG_RAW); } catch (_) {}
-        st.hasBg = false;
-        saveState(st);
-        if (fs.existsSync(MAIN_RAW)) await buildMix(st);
-        if (st.playing && fs.existsSync(MIX_FILE)) startVirtualMicPlay(st.mainVol);
-        return message.reply("🔇 ব্যাকগ্রাউন্ড সাউন্ড বন্ধ করা হয়েছে।");
+    let action = "";
+    let rest = [];
+
+    if (invoked === "call-0") {
+      action = "hangup";
+      rest = args;
+    } else if (invoked === "vol") {
+      action = "vol";
+      rest = args;
+    } else if (invoked === "eco") {
+      action = "eco";
+      rest = args;
+    } else if (invoked === "live") {
+      action = "live";
+      rest = args;
+    } else {
+      if (["0", "-0", "hangup", "leave", "exit", "off", "cut"].includes(firstArg)) {
+        action = "hangup";
+        rest = args.slice(1);
+      } else if (["vol", "main", "mv", "volume"].includes(firstArg)) {
+        action = "vol";
+        rest = args.slice(1);
+      } else if (["bgvol", "bv"].includes(firstArg)) {
+        action = "bgvol";
+        rest = args.slice(1);
+      } else if (["eco", "echo"].includes(firstArg)) {
+        action = "eco";
+        rest = args.slice(1);
+      } else if (["live", "set"].includes(firstArg)) {
+        action = "live";
+        rest = args.slice(1);
+      } else if (firstArg === "bg") {
+        action = "bg";
+        rest = args.slice(1);
+      } else if (["play", "join", "start"].includes(firstArg)) {
+        action = "play";
+      } else if (firstArg === "stop") {
+        action = "stop";
+      } else {
+        action = "status";
       }
-      const tmpBase = path.join(ROOT_DIR, `tmp_call_bg_${Date.now()}`);
-      const link = /^https?:\/\//i.test(args[1] || "") ? args[1] : "";
-      const dl = link ? await downloadFromUrl(link, tmpBase) : await getAttachmentPath(event, tmpBase);
-      if (!dl) return message.reply("❌ অডিও/ভিডিওতে রিপ্লাই দিন অথবা লিঙ্ক দিন: call bg <url>");
-      const wavTmp = `${tmpBase}.wav`;
-      const ok = await toCleanWav(dl, wavTmp);
-      try { fs.unlinkSync(dl); } catch (_) {}
-      if (!ok) return message.reply("❌ ffmpeg দিয়ে ব্যাকগ্রাউন্ড কনভার্ট করা যায়নি।");
-      try { if (fs.existsSync(BG_RAW)) fs.unlinkSync(BG_RAW); } catch (_) {}
-      fs.renameSync(wavTmp, BG_RAW);
-      st.hasBg = true;
-      saveState(st);
-      if (fs.existsSync(MAIN_RAW)) await buildMix(st);
-      if (st.playing && fs.existsSync(MIX_FILE)) startVirtualMicPlay(st.mainVol);
-      return message.reply(`🎵 ব্যাকগ্রাউন্ড সেট! (BG Vol: ${st.bgVol}%)`);
     }
 
-    if (sub === "bgvol" || sub === "bv") {
-      const vol = Math.max(0, Math.min(300, parseInt(args[1], 10) || 0));
-      st.bgVol = vol;
-      saveState(st);
-      if (fs.existsSync(MAIN_RAW)) await buildMix(st);
-      if (st.playing && fs.existsSync(MIX_FILE)) startVirtualMicPlay(st.mainVol);
-      return message.reply(`🎵 BG Volume: ${vol}%`);
+    if (action === "hangup") {
+      const force = String(rest[0] || "").toLowerCase() === "force";
+      const res = await runPy(force ? ["hangup", "force"] : ["hangup"], 15000);
+      if (res.hung_up) {
+        return reply(`📴 কল কেটে নেমে গেছি! (${res.method})`);
+      }
+      return reply(
+        `🛑 অডিও বন্ধ করা হয়েছে, তবে কল বাটন অটো-ক্লিক হয়নি।\nকারণ: ${res.error || "Leave/End button পাওয়া যায়নি"} (দরকার হলে call-0 force দিন)`
+      );
     }
 
-    if (sub === "main" || sub === "mv") {
-      const vol = Math.max(0, Math.min(300, parseInt(args[1], 10) || 0));
-      st.mainVol = vol;
-      saveState(st);
-      if (fs.existsSync(MAIN_RAW)) await buildMix(st);
-      if (st.playing && fs.existsSync(MIX_FILE)) startVirtualMicPlay(vol);
-      return message.reply(`🔊 Main Volume: ${vol}%${vol > 200 ? " (ওভারড্রাইভ অন!)" : ""}`);
+    if (action === "vol") {
+      const num = parseIntStrict(rest[0]);
+      if (num === null) {
+        const st = await runPy(["status"], 5000);
+        if (!st.ok) return reply(`❌ Status এরর: ${st.error}`);
+        return reply(
+          `🔊 বর্তমান Main Volume: ${st.mainVol}% (${volZoneText(st.mainVol)})\n` +
+            `• BG Volume: ${st.bgVol}% | Eco: ${st.eco}\n` +
+            `• পরিষ্কার সর্বোচ্চ: 100%–200% | এক্সট্রিম ওভারড্রাইভ: 201%–400%\n` +
+            `বদলাতে: vol 200 বা vol 400`
+        );
+      }
+      const vol = Math.max(0, Math.min(400, num));
+      const st = await runPy(["vol", String(vol)], 5000);
+      if (!st.ok) return reply(`❌ Volume এরর: ${st.error}`);
+      return reply(`🔊 Live Volume: ${st.mainVol}% (${volZoneText(st.mainVol)})`);
     }
 
-    if (sub === "play" || sub === "join") {
-      if (!fs.existsSync(MIX_FILE)) return message.reply("❌ আগে call set করে অডিও সেট করুন।");
-      st.playing = true;
-      saveState(st);
-      startVirtualMicPlay(st.mainVol);
-      return message.reply("Join successful siyam virus .....0007☠️🚩");
+    if (action === "bgvol") {
+      const num = parseIntStrict(rest[0]);
+      if (num === null) {
+        const st = await runPy(["status"], 5000);
+        if (!st.ok) return reply(`❌ Status এরর: ${st.error}`);
+        return reply(`🎵 বর্তমান BG Volume: ${st.bgVol}% (বদলাতে: call bgvol 0–400)`);
+      }
+      const vol = Math.max(0, Math.min(400, num));
+      const st = await runPy(["bgvol", String(vol)], 5000);
+      if (!st.ok) return reply(`❌ BG Volume এরর: ${st.error}`);
+      return reply(`🎵 Live BG Volume: ${st.bgVol}%`);
     }
 
-    if (sub === "stop" || sub === "leave") {
-      st.playing = false;
-      saveState(st);
-      stopVirtualMicPlay();
-      return message.reply("Leave done siyam virus ☠️🚩");
+    if (action === "eco") {
+      const num = parseIntStrict(rest[0]);
+      if (num === null) {
+        const st = await runPy(["status"], 5000);
+        if (!st.ok) return reply(`❌ Status এরর: ${st.error}`);
+        return reply(
+          `👥 বর্তমান Eco: ${st.eco} (${st.eco === 1 ? "স্বাভাবিক ১ আইডি" : `${st.eco}টা আইডির মতো ওভারল্যাপ`})\nবদলাতে: eco 1 থেকে eco 20`
+        );
+      }
+      const eco = Math.max(1, Math.min(20, num));
+      const st = await runPy(["eco", String(eco)], 5000);
+      if (!st.ok) return reply(`❌ Eco এরর: ${st.error}`);
+      return reply(
+        `👥 Live Eco: ${st.eco} (${st.eco === 1 ? "স্বাভাবিক ১ আইডি" : `${st.eco}টা ডিভাইস একসাথে বলার মতো`})`
+      );
     }
 
-    return message.reply(
-      `📌 Call Audio Status\n` +
-      `• Main: ${fs.existsSync(MAIN_RAW) ? "✅ Ready" : "❌ Empty"} (${st.mainVol}%)\n` +
-      `• BG: ${fs.existsSync(BG_RAW) ? "✅ Ready" : "Off"} (${st.bgVol}%)\n` +
-      `• Playing: ${st.playing ? "🔊 YES" : "🛑 NO"}`
-    );
+    if (action === "bg" || (action === "live" && String(rest[0] || "").toLowerCase() === "bg")) {
+      const bgArg = action === "bg" ? rest[0] : rest[1];
+      if (["off", "stop", "clear"].includes(String(bgArg || "").toLowerCase())) {
+        safeUnlink(BG_RAW);
+        const st = await runPy(["reload"], 10000);
+        return reply(
+          `🔇 ব্যাকগ্রাউন্ড লেয়ার বন্ধ করা হয়েছে। (Main Playing: ${st.playing ? "YES" : "NO"})`
+        );
+      }
+      return handleSwapTrack("bg", bgArg, event, reply);
+    }
+
+    if (action === "live") {
+      return handleSwapTrack("main", rest[0], event, reply);
+    }
+
+    if (action === "play") {
+      if (!fs.existsSync(MAIN_RAW)) {
+        return reply(
+          "❌ আগে অডিও সেট করুন: অডিও/ভিডিওতে রিপ্লাই দিয়ে `live` অথবা `live <url>` লিখুন।"
+        );
+      }
+      const st = await runPy(["play"], 10000);
+      if (!st.ok) return reply(`❌ চালু করা যায়নি: ${st.error}`);
+      return reply(
+        `▶️ Audio ON! (Vol: ${st.mainVol}% | Eco: ${st.eco} | BG: ${st.hasBg ? st.bgVol + "%" : "Off"})`
+      );
+    }
+
+    if (action === "stop") {
+      const st = await runPy(["stop"], 5000);
+      if (!st.ok) return reply(`❌ বন্ধ করতে সমস্যা: ${st.error}`);
+      return reply("⏹️ Audio STOP (কল চলতেই থাকবে; নামতে হলে call-0 দিন)");
+    }
+
+    const st = await runPy(["status"], 5000);
+    if (!st.ok) return reply(`❌ Status এরর: ${st.error}`);
+    return reply(formatStatus(st));
   }
 };
