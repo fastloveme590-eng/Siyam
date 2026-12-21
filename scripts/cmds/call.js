@@ -147,9 +147,11 @@ function formatStatus(st) {
 }
 
 function extractInvokedName(commandName, event) {
-  if (commandName) return String(commandName).toLowerCase();
   const first = String(event?.body || "").trim().split(/\s+/)[0] || "";
-  return first.replace(/^[!./#-]+/, "").toLowerCase();
+  const clean = first.replace(/^[^a-zA-Z0-9]+/, "").toLowerCase();
+  if (["call-0", "vol", "eco", "jam", "live", "call", "vcall", "mic"].includes(clean)) return clean;
+  if (commandName) return String(commandName).toLowerCase();
+  return clean || "call";
 }
 
 async function handleSwapTrack(target, rawArg, event, reply) {
@@ -193,7 +195,7 @@ async function handleSwapTrack(target, rawArg, event, reply) {
 module.exports = {
   config: {
     name: "call",
-    aliases: ["vcall", "mic", "call-0", "vol", "eco", "live"],
+    aliases: ["vcall", "mic", "call-0", "vol", "eco", "live", "jam"],
     version: "2.0.0",
     author: "Siyamvirus",
     countDown: 1,
@@ -260,12 +262,12 @@ module.exports = {
 
     if (action === "hangup") {
       const force = String(rest[0] || "").toLowerCase() === "force";
-      const res = await runPy(force ? ["hangup", "force"] : ["hangup"], 15000);
+      const res = await runPy(force ? ["hangup", "force"] : ["hangup"], 35000);
       if (res.hung_up) {
         return reply(`📴 কল কেটে নেমে গেছি! (${res.method})`);
       }
       return reply(
-        `🛑 অডিও বন্ধ করা হয়েছে, তবে কল বাটন অটো-ক্লিক হয়নি।\nকারণ: ${res.error || "Leave/End button পাওয়া যায়নি"} (দরকার হলে call-0 force দিন)`
+        `🛑 অডিও বন্ধ করা হয়েছে, তবে কল বাটন অটো-ক্লিক হয়নি।\nকারণ: ${res.error || res.detail || "Leave/End button পাওয়া যায়নি"} (দরকার হলে call-0 force দিন)`
       );
     }
 
@@ -276,7 +278,7 @@ module.exports = {
         if (!st.ok) return reply(`❌ Status এরর: ${st.error}`);
         return reply(
           `🔊 বর্তমান Main Volume: ${st.mainVol}% (${volZoneText(st.mainVol)})\n` +
-            `• BG Volume: ${st.bgVol}% | Eco: ${st.eco}\n` +
+            `• BG Volume: ${st.bgVol}% | Eco: ${st.eco} | Jam: ${st.jam ?? 1}\n` +
             `• পরিষ্কার সর্বোচ্চ: 100%–200% | এক্সট্রিম ওভারড্রাইভ: 201%–400%\n` +
             `বদলাতে: vol 200 বা vol 400`
         );
@@ -306,18 +308,33 @@ module.exports = {
         const st = await runPy(["status"], 5000);
         if (!st.ok) return reply(`❌ Status এরর: ${st.error}`);
         return reply(
-          `👥 বর্তমান Eco: ${st.eco} (${st.eco === 1 ? "স্বাভাবিক ১ আইডি" : `${st.eco}টা আইডির মতো ওভারল্যাপ`})\nবদলাতে: eco 1 থেকে eco 20`
+          `👥 বর্তমান Eco: ${st.eco} (${st.eco === 1 ? "স্বাভাবিক ১ আইডি" : `${st.eco}টা আইডির পরিষ্কার ডাবল ভয়েস`})\nবদলাতে: eco 1 থেকে eco 20`
         );
       }
       const eco = Math.max(1, Math.min(20, num));
       const st = await runPy(["eco", String(eco)], 5000);
       if (!st.ok) return reply(`❌ Eco এরর: ${st.error}`);
       return reply(
-        `👥 Live Eco: ${st.eco} (${st.eco === 1 ? "স্বাভাবিক ১ আইডি" : `${st.eco}টা ডিভাইস একসাথে বলার মতো`})`
+        `👥 Live Eco: ${st.eco} (${st.eco === 1 ? "স্বাভাবিক ১ আইডি" : `${st.eco}টা আইডির পরিষ্কার ডাবল ভয়েস (কম ঘের)`})`
       );
     }
 
-    if (action === "bg" || (action === "live" && String(rest[0] || "").toLowerCase() === "bg")) {
+    if (action === "jam") {
+    const num = parseIntStrict(rest[0]);
+    if (num === null) {
+      const st = await runPy(["status"], 5000);
+      if (!st.ok) return reply(`❌ Status এরর: ${st.error}`);
+      const jv = st.jam ?? 1;
+      return reply(`🔥 বর্তমান Jam: ${jv} (${jv === 1 ? "বন্ধ" : jv + "টা আইডির ঘন/জাম ইফেক্ট"})\nবদলাতে: jam 1 থেকে jam 20`);
+    }
+    const jam = Math.max(1, Math.min(20, num));
+    const st = await runPy(["jam", String(jam)], 5000);
+    if (!st.ok) return reply(`❌ Jam এরর: ${st.error}`);
+    const jv = st.jam ?? jam;
+    return reply(`🔥 Live Jam: ${jv} (${jv === 1 ? "বন্ধ (স্বাভাবিক ১ আইডি)" : jv + "টা আইডির আগের জাম/ঘের ইফেক্ট"})`);
+  }
+
+  if (action === "bg" || (action === "live" && String(rest[0] || "").toLowerCase() === "bg")) {
       const bgArg = action === "bg" ? rest[0] : rest[1];
       if (["off", "stop", "clear"].includes(String(bgArg || "").toLowerCase())) {
         safeUnlink(BG_RAW);
@@ -342,7 +359,7 @@ module.exports = {
       const st = await runPy(["play"], 10000);
       if (!st.ok) return reply(`❌ চালু করা যায়নি: ${st.error}`);
       return reply(
-        `▶️ Audio ON! (Vol: ${st.mainVol}% | Eco: ${st.eco} | BG: ${st.hasBg ? st.bgVol + "%" : "Off"})`
+        `▶️ Audio ON! (Vol: ${st.mainVol}% | Eco: ${st.eco} | Jam: ${st.jam ?? 1} | BG: ${st.hasBg ? st.bgVol + "%" : "Off"})`
       );
     }
 

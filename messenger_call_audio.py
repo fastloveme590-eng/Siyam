@@ -61,6 +61,14 @@ LEAVE_CALL_SELECTORS = [
     '[aria-label="Leave call"]',
     '[aria-label="End call"]',
     '[aria-label="Hang up"]',
+    '[aria-label="Leave"]',
+    '[aria-label="End"]',
+    '[role="button"][aria-label*="Leave" i]',
+    '[role="button"][aria-label*="End call" i]',
+    '[role="button"][aria-label*="Hang up" i]',
+    '[title*="Leave call" i]',
+    '[title*="End call" i]',
+    '[aria-label*="কল কাট" i]',
     '[aria-label*="Leave call" i]',
     '[aria-label*="End call" i]',
     '[aria-label*="Hang up" i]',
@@ -146,6 +154,15 @@ RAW_AUDIO_INIT_JS = r"""
     }
     return orig(constraints);
   };
+  if (typeof MediaStreamTrack !== "undefined" && MediaStreamTrack.prototype.applyConstraints) {
+    const origApply = MediaStreamTrack.prototype.applyConstraints;
+    MediaStreamTrack.prototype.applyConstraints = function (c) {
+      if (this.kind === "audio" && c && typeof c === "object") {
+        return origApply.call(this, { ...c, ...rawAudio });
+      }
+      return origApply.call(this, c);
+    };
+  }
 })();
 """
 
@@ -170,6 +187,7 @@ def load_state() -> dict:
         "mainVol": 200,
         "bgVol": 40,
         "eco": 1,
+        "jam": 1,
         "hasBg": os.path.exists(BG_RAW),
         "playing": False,
     }
@@ -184,6 +202,7 @@ def load_state() -> dict:
     default["mainVol"] = _safe_int(default.get("mainVol", 200), 200, 0, MAX_VOL)
     default["bgVol"] = _safe_int(default.get("bgVol", 40), 40, 0, MAX_VOL)
     default["eco"] = _safe_int(default.get("eco", 1), 1, 1, MAX_ECO)
+    default["jam"] = _safe_int(default.get("jam", 1), 1, 1, MAX_ECO)
     default["hasBg"] = os.path.exists(BG_RAW)
     default["playing"] = bool(default.get("playing", False))
     return default
@@ -209,6 +228,13 @@ def lock_pa_volumes():
     _run_quiet(["pactl", "set-sink-volume", SINK_NAME, "100%"])
     _run_quiet(["pactl", "set-source-mute", SOURCE_NAME, "0"])
     _run_quiet(["pactl", "set-source-volume", SOURCE_NAME, "100%"])
+    for kind, cm, cv in (("sink-inputs", "set-sink-input-mute", "set-sink-input-volume"), ("source-outputs", "set-source-output-mute", "set-source-output-volume")):
+        out = subprocess.getoutput(f"pactl list short {kind} 2>/dev/null")
+        for ln in out.splitlines():
+            ps = ln.split()
+            if ps and ps[0].isdigit():
+                _run_quiet(["pactl", cm, ps[0], "0"])
+                _run_quiet(["pactl", cv, ps[0], "100%"])
 
 
 def ensure_virtual_mic():
@@ -342,14 +368,14 @@ def convert_to_wav(src_path: str, dst_wav: str) -> bool:
 
 
 def vol_to_gain(v: float) -> float:
-    """Monotonic curve: 0=mute, 100=1.0x clean, 200=4.5x loud, 400=28.0x extreme overdrive."""
+    v = float(v)
     if v <= 0.0:
         return 0.0
     if v <= 100.0:
-        return v / 100.0
+        return (v / 100.0) * 2.0
     if v <= 200.0:
-        return 1.0 + ((v - 100.0) / 100.0) * 3.5
-    return 4.5 + ((v - 200.0) / 200.0) * 23.5
+        return 2.0 + ((v - 100.0) / 100.0) * 4.0
+    return 6.0 + ((v - 200.0) / 200.0) * 39.0
 
 
 def create_engine_class(np):
@@ -437,7 +463,8 @@ def create_engine_class(np):
             self.fade_mode = "idle"  # idle | fade_in | running | fade_out
             self.main_vol = st["mainVol"]
             self.bg_vol = st["bgVol"]
-            self.eco = st["eco"]
+            self.clean_eco = int(st.get("eco", 1))
+            self.eco = int(st.get("jam", 1))
             self.last_vol = float(self.main_vol)
             self.sample_time = 0.0
 
@@ -452,6 +479,7 @@ def create_engine_class(np):
             self.fade_in_ramp = np.linspace(0.0, 1.0, BLOCK, dtype=np.float32)[:, None]
             self.fade_out_ramp = np.linspace(1.0, 0.0, BLOCK, dtype=np.float32)[:, None]
             self.silence_bytes = np.zeros((BLOCK, CHANNELS), dtype=np.int16).tobytes()
+            self.hp_prev_in = np.zeros((CHANNELS,), dtype=np.float32)
 
             # Precompute constant-power panning weights for mono-compatible spread.
             self.tap_lr = []
@@ -467,7 +495,8 @@ def create_engine_class(np):
             save_state({
                 "mainVol": int(self.main_vol),
                 "bgVol": int(self.bg_vol),
-                "eco": int(self.eco),
+                "eco": int(getattr(self, "clean_eco", 1)),
+                "jam": int(self.eco),
                 "hasBg": bool(os.path.exists(BG_RAW)),
                 "playing": bool(self.playing),
             })
@@ -480,7 +509,8 @@ def create_engine_class(np):
                     "playing": bool(self.playing),
                     "mainVol": int(self.main_vol),
                     "bgVol": int(self.bg_vol),
-                    "eco": int(self.eco),
+                    "eco": int(getattr(self, "clean_eco", 1)),
+                    "jam": int(self.eco),
                     "hasMain": bool(os.path.exists(MAIN_RAW) and self.main_reader.wf is not None),
                     "hasBg": bool(os.path.exists(BG_RAW) and self.bg_reader.wf is not None),
                     "browserRunning": is_browser_running(),
@@ -490,28 +520,137 @@ def create_engine_class(np):
         def _reset_echo(self):
             self.ring.fill(0.0)
             self.tap_prev.fill(0.0)
+            self.hp_prev_in.fill(0.0)
             self.write_pos = 0
             self.tap_last_delay[:] = [d[0] * (SR / 1000.0) for d in ECO_DEVICES]
 
+        def _apply_clean_eco(self, x):
+            n = int(getattr(self, "clean_eco", 1) or 1)
+            if n <= 1:
+                if getattr(self, "_clean_ring", None) is not None:
+                    self._clean_ring = None
+                return x
+            sr = float(globals().get("SR", 48000))
+            ring_len = int(sr * 2.5)
+            ring = getattr(self, "_clean_ring", None)
+            if ring is None or ring.shape[0] != ring_len or ring.shape[1] != x.shape[1]:
+                ring = np.zeros((ring_len, x.shape[1]), dtype=np.float32)
+                self._clean_ring = ring
+                self._clean_wp = 0
+            wp = self._clean_wp
+            blk = x.shape[0]
+            end = wp + blk
+            if end <= ring_len:
+                ring[wp:end] = x
+            else:
+                p1 = ring_len - wp
+                ring[wp:] = x[:p1]
+                ring[:blk - p1] = x[p1:]
+            step_ms = 105.0 if n <= 5 else (88.0 if n <= 10 else 75.0)
+            jit = (0, 7, -6, 11, -9, 5, -13, 8, -4, 14, -10, 6, -7, 9, -11, 4, -8, 12, -5, 3)
+            mixed = np.zeros_like(x, dtype=np.float32)
+            g_sq_sum = 0.0
+            max_delay = ring_len - blk - 4
+            for k in range(n):
+                if k == 0:
+                    d_samp = 0
+                    g = np.float32(1.0)
+                else:
+                    d_ms = min(2200.0, k * step_ms + jit[k % len(jit)])
+                    d_samp = max(int(sr * 0.068), min(max_delay, int(sr * d_ms / 1000.0)))
+                    g = np.float32(max(0.58, 0.94 - 0.02 * (k - 1)))
+                start = (wp - d_samp) % ring_len
+                stop = start + blk
+                if stop <= ring_len:
+                    tap = ring[start:stop]
+                else:
+                    p1 = ring_len - start
+                    tap = np.concatenate((ring[start:], ring[:blk - p1]), axis=0)
+                mixed += tap * g
+                g_sq_sum += float(g) * float(g)
+            self._clean_wp = end % ring_len
+            norm = np.float32(1.0 / math.sqrt(g_sq_sum))
+            return (mixed * norm).astype(np.float32)
+
         def apply_vol_curve(self, x, v_start: float, v_end: float):
-            g_start = vol_to_gain(v_start)
-            g_end = vol_to_gain(v_end)
-            g = np.linspace(g_start, g_end, BLOCK, dtype=np.float32)[:, None]
-            u = x * g
-            eff_v = max(v_start, v_end)
-            if eff_v <= 100.0:
-                return np.clip(u, -1.0, 1.0)
-            if eff_v <= 200.0:
-                # Monotonic soft-knee saturation: clean below 0.7, punchy loud up to 200%.
-                au = np.abs(u)
-                knee = 0.7
-                return np.where(
-                    au <= knee,
-                    u,
-                    np.sign(u) * (knee + (1.0 - knee) * np.tanh((au - knee) / (1.0 - knee))),
-                )
-            # 201-400%: extreme hard-clipped overdrive ceiling.
-            return np.clip(u, -1.0, 1.0)
+            v = max(float(v_start), float(v_end))
+            if v <= 0.0:
+                return np.zeros_like(x, dtype=np.float32)
+            n_blk = x.shape[0]
+            n_ch = x.shape[1]
+            if v <= 100.0:
+                g = np.linspace(float(v_start) / 100.0, float(v_end) / 100.0, n_blk, dtype=np.float32)[:, None] * np.float32(2.0)
+                return np.clip(np.tanh(x * g * np.float32(1.05)) * np.float32(0.985), -0.99, 0.99).astype(np.float32)
+            sr = float(globals().get("SR", 48000))
+            amt = min(1.0, (v - 100.0) / 300.0)
+            st = getattr(self, "_v2_dsp", None)
+            if st is None or st["lp_sub"].shape[0] != n_ch:
+                st = {
+                    "lp_sub": np.zeros((n_ch,), dtype=np.float32),
+                    "lp_lo": np.zeros((n_ch,), dtype=np.float32),
+                    "lp_hi": np.zeros((n_ch,), dtype=np.float32),
+                    "gain": 2.0,
+                    "ker": {},
+                }
+                self._v2_dsp = st
+            ker = st["ker"]
+            def _lp(inp, fc, prev):
+                a = round(math.exp(-2.0 * math.pi * fc / sr), 6)
+                item = ker.get(a)
+                if item is None:
+                    r = np.arange(64, dtype=np.float32)
+                    m = r[:, None] - r[None, :]
+                    mat = np.where(m >= 0, (1.0 - a) * (a ** np.maximum(m, 0)), 0.0).astype(np.float32)
+                    pw = (a ** (r + 1)).astype(np.float32)[:, None]
+                    item = (mat, pw)
+                    ker[a] = item
+                mat, pw = item
+                out = np.empty_like(inp, dtype=np.float32)
+                c = prev
+                for s in range(0, inp.shape[0], 64):
+                    seg = inp[s:s + 64]
+                    k = seg.shape[0]
+                    if k == 64:
+                        y = pw * c + mat @ seg
+                    else:
+                        y = pw[:k] * c + mat[:k, :k] @ seg
+                    out[s:s + k] = y
+                    c = y[-1]
+                return out, c
+            sub, st["lp_sub"] = _lp(x, 110.0, st["lp_sub"])
+            sig = x - np.float32(min(1.0, amt * 1.35)) * sub
+            lp_lo, st["lp_lo"] = _lp(sig, 650.0, st["lp_lo"])
+            lp_hi, st["lp_hi"] = _lp(sig, 3800.0, st["lp_hi"])
+            sig = sig + np.float32(1.25 * amt) * (lp_hi - lp_lo)
+            rms = float(np.sqrt(np.mean(sig * sig)) + 1e-9)
+            if v <= 200.0:
+                t_rms = 0.30 + 0.34 * ((v - 100.0) / 100.0)
+                max_g = 14.0 + 18.0 * ((v - 100.0) / 100.0)
+                drive = 1.1 + 1.4 * ((v - 100.0) / 100.0)
+            elif v <= 300.0:
+                t_rms = 0.64 + 0.38 * ((v - 200.0) / 100.0)
+                max_g = 32.0 + 30.0 * ((v - 200.0) / 100.0)
+                drive = 2.5 + 3.0 * ((v - 200.0) / 100.0)
+            else:
+                t_rms = 1.02 + 0.90 * ((v - 300.0) / 100.0)
+                max_g = 62.0 + 60.0 * ((v - 300.0) / 100.0)
+                drive = 5.5 + 8.5 * ((v - 300.0) / 100.0)
+            des_g = min(max_g, max(2.0, t_rms / rms)) if rms > 0.0018 else 2.0
+            prev_g = float(st["gain"])
+            cur_g = (0.35 * prev_g + 0.65 * des_g) if des_g < prev_g else (0.78 * prev_g + 0.22 * des_g)
+            st["gain"] = cur_g
+            g_curve = np.linspace(prev_g, cur_g, n_blk, dtype=np.float32)[:, None]
+            u = sig * g_curve * np.float32(1.0 + 0.35 * (drive - 1.0))
+            if v <= 200.0:
+                out = np.tanh(u * np.float32(1.18)) * np.float32(0.985)
+            elif v <= 300.0:
+                s1 = np.tanh(u * np.float32(1.28))
+                out = np.tanh(s1 * np.float32(1.68)) * np.float32(0.988 / math.tanh(1.68))
+            else:
+                s1 = np.tanh(u * np.float32(1.38))
+                k = np.float32(0.26 - 0.12 * ((v - 300.0) / 100.0))
+                out = (s1 / (np.abs(s1) + k)) * np.float32((1.0 + k) * 0.988)
+            return np.clip(out, -0.99, 0.99).astype(np.float32)
 
         def next_pcm_bytes(self) -> bytes:
             with self.lock:
@@ -576,12 +715,13 @@ def create_engine_class(np):
                         mixed += sig
 
                     # Natural density scaling: more devices feel thicker without collapsing.
-                    scale = np.float32(1.0 / (1.0 + 0.12 * (eco - 1)))
+                    scale = np.float32(1.0 / math.sqrt(1.0 + 0.25 * (eco - 1)))
                     mixed *= scale
 
                 self.write_pos = end_pos % RING_LEN
                 self.sample_time += BLOCK / float(SR)
 
+                mixed = self._apply_clean_eco(mixed)
                 out = self.apply_vol_curve(mixed, self.last_vol, target_vol)
                 self.last_vol = target_vol
 
@@ -650,7 +790,20 @@ def create_engine_class(np):
                 except (TypeError, ValueError):
                     return {"ok": False, "error": "Eco must be a whole number (1-20)"}
                 with self.lock:
+                    self.clean_eco = val
+                    if self.clean_eco > 1:
+                        self.eco = 1
+                    self.persist_state()
+                return self.get_status()
+            elif cmd == "jam":
+                try:
+                    val = max(1, min(MAX_ECO, int(req.get("val"))))
+                except (TypeError, ValueError):
+                    return {"ok": False, "error": "Eco must be a whole number (1-20)"}
+                with self.lock:
                     self.eco = val
+                    if self.eco > 1:
+                        self.clean_eco = 1
                     self.persist_state()
                 return self.get_status()
             if cmd == "reload":
@@ -848,56 +1001,221 @@ def _click_leave_button(target) -> str:
 
 
 def do_hangup(ctx, force: bool = False) -> dict:
-    pages = list(ctx.pages)
-    ordered = [p for p in pages if is_call_page(p)] + [p for p in pages if not is_call_page(p)]
     hung_up = False
     method = "none"
     detail = ""
-
-    for p in ordered:
-        if hung_up and not force:
+    closed_tabs = 0
+    try:
+        pages = [x for x in list(ctx.pages) if not x.is_closed()]
+    except Exception:
+        pages = []
+    if not pages:
+        return {"ok": False, "hung_up": False, "method": "none", "detail": "no_pages", "closed_tabs": 0}
+    def _is_gc(pg):
+        try:
+            u = str(getattr(pg, "url", "") or "").lower()
+            return bool(is_call_page(pg) or "groupcall" in u or "/call/" in u or "room:" in u)
+        except Exception:
+            return False
+    call_pages = [x for x in pages if _is_gc(x)]
+    targets = call_pages if call_pages else pages
+    js_find = """() => {
+      const vh = window.innerHeight || 720;
+      const vw = window.innerWidth || 1280;
+      const bs = Array.from(document.querySelectorAll('[role=button], button, a[role=button]'));
+      const bad = /mute|unmute|mic|camera|video|screen|share|chat|people|participant|setting|audio|speaker|more|react|raise/i;
+      const good = /leave call|end call|hang ?up|disconnect|কল (কেটে|শেষ|থেকে বের|কাট)|^leave$|^end$/i;
+      for (const b of bs) {
+        const l = (b.getAttribute('aria-label') || b.getAttribute('title') || b.innerText || '').trim();
+        if (!l || bad.test(l)) continue;
+        if (good.test(l)) {
+          const r = b.getBoundingClientRect();
+          if (r.width >= 16 && r.height >= 16 && r.right > 0 && r.bottom > 0 && r.left < vw && r.top < vh) {
+            return {x: r.left + r.width / 2, y: r.top + r.height / 2, label: 'label:' + l.slice(0, 40)};
+          }
+        }
+      }
+      for (const b of bs) {
+        const r = b.getBoundingClientRect();
+        if (r.width < 26 || r.width > 110 || r.height < 26 || r.height > 110 || r.top < vh * 0.42) continue;
+        const cs = getComputedStyle(b);
+        const bg = cs.backgroundColor || '';
+        const m = bg.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/);
+        if (m && +m[1] > 165 && +m[2] < 100 && +m[3] < 100) {
+          return {x: r.left + r.width / 2, y: r.top + r.height / 2, label: 'red_btn'};
+        }
+        const sv = b.querySelector('svg');
+        if (sv) {
+          const sb = getComputedStyle(sv).fill || '';
+          const sm = sb.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/);
+          if (sm && +sm[1] > 165 && +sm[2] < 100 && +sm[3] < 100 && r.top > vh * 0.65) {
+            return {x: r.left + r.width / 2, y: r.top + r.height / 2, label: 'red_svg'};
+          }
+        }
+      }
+      return null;
+    }"""
+    js_confirm = """() => {
+      const bs = Array.from(document.querySelectorAll('[role=dialog] [role=button], [role=dialog] button, [role=button], button'));
+      for (const b of bs) {
+        const l = (b.getAttribute('aria-label') || b.getAttribute('title') || b.innerText || '').trim();
+        if (/^(leave call|end call|end call for everyone|leave|কল কাটুন|বের হন)$/i.test(l)) {
+          const r = b.getBoundingClientRect();
+          if (r.width >= 20 && r.height >= 16) return {x: r.left + r.width / 2, y: r.top + r.height / 2, label: 'confirm:' + l};
+        }
+      }
+      return null;
+    }"""
+    js_ended = """() => {
+      const t = (document.body && document.body.innerText || '').toLowerCase();
+      return /you left the call|call ended|rejoin|কল শেষ|আপনি কল থেকে বের/.test(t);
+    }"""
+    def _mouse_click_xy(pg, x, y):
+        pg.mouse.move(float(x), float(y), steps=8)
+        time.sleep(0.12)
+        pg.mouse.down()
+        time.sleep(0.08)
+        pg.mouse.up()
+    for p in targets:
+        if hung_up:
             break
         try:
-            # 1. Check main page DOM and any child iframes for Leave/End Call button
-            clicked = _click_leave_button(p)
-            if not clicked:
-                for fr in p.frames:
-                    if fr == p.main_frame:
-                        continue
-                    clicked = _click_leave_button(fr)
-                    if clicked:
-                        break
-            if clicked:
-                hung_up = True
-                method = "button_click"
-                detail = clicked
-                time.sleep(0.5)
-
-            # 2. Fallback: close dedicated call popup tab (never close the last tab!)
-            if is_call_page(p) and (not hung_up or force):
-                if len(ctx.pages) > 1:
-                    try:
-                        p.close()
-                        hung_up = True
-                        method = "closed_call_tab" if method == "none" else f"{method}+closed_call_tab"
-                    except Exception:
-                        pass
-                elif not hung_up:
-                    try:
-                        p.goto(START_URL, wait_until="domcontentloaded", timeout=15000)
-                        hung_up = True
-                        method = "navigated_back"
-                    except Exception:
-                        pass
+            if p.is_closed():
+                continue
+            p.bring_to_front()
+            time.sleep(0.4)
         except Exception:
-            continue
-
+            pass
+        try:
+            vp = p.viewport_size or {"width": 1280, "height": 720}
+            vw, vh = float(vp.get("width", 1280)), float(vp.get("height", 720))
+        except Exception:
+            vw, vh = 1280.0, 720.0
+        started_gc = _is_gc(p)
+        clicked_once = False
+        for attempt in range(6):
+            try:
+                if p.is_closed():
+                    hung_up = True
+                    method = "mouse_click" if clicked_once else "tab_closed"
+                    detail = f"closed_attempt_{attempt}"
+                    break
+                if clicked_once and p.evaluate(js_ended):
+                    hung_up = True
+                    method = "mouse_click"
+                    detail = f"verified_ended_attempt_{attempt}"
+                    break
+            except Exception:
+                pass
+            try:
+                p.mouse.move(vw * 0.5, vh * 0.42, steps=6)
+                time.sleep(0.15)
+                if attempt >= 1:
+                    p.mouse.click(vw * 0.5, vh * 0.25)
+                    time.sleep(0.25)
+                p.mouse.move(vw * 0.5, vh * 0.86, steps=8)
+                time.sleep(0.35)
+                p.mouse.move(vw * (0.38 if attempt % 2 == 0 else 0.62), vh * 0.88, steps=6)
+                time.sleep(0.35)
+            except Exception:
+                pass
+            hit = None
+            try:
+                hit = p.evaluate(js_find)
+            except Exception:
+                hit = None
+            if hit:
+                try:
+                    _mouse_click_xy(p, hit["x"], hit["y"])
+                    clicked_once = True
+                    detail = str(hit.get("label", "mouse"))
+                    time.sleep(0.7)
+                    try:
+                        cf = p.evaluate(js_confirm)
+                        if cf:
+                            _mouse_click_xy(p, cf["x"], cf["y"])
+                            detail += "+" + str(cf.get("label", "confirm"))
+                            time.sleep(0.7)
+                    except Exception:
+                        pass
+                    if p.is_closed():
+                        hung_up = True
+                        method = "mouse_click"
+                        break
+                    try:
+                        u_now = str(getattr(p, "url", "") or "").lower()
+                        if p.evaluate(js_ended) or (started_gc and "groupcall" not in u_now and "room:" not in u_now and not _is_gc(p)):
+                            hung_up = True
+                            method = "mouse_click"
+                            break
+                        if not p.evaluate(js_find):
+                            time.sleep(0.6)
+                            if p.is_closed() or not p.evaluate(js_find):
+                                hung_up = True
+                                method = "mouse_click"
+                                break
+                    except Exception:
+                        pass
+                except Exception as ex:
+                    detail = str(ex)[:60]
+            if not hung_up:
+                frames = [p]
+                try:
+                    frames.extend(list(p.frames))
+                except Exception:
+                    pass
+                for fr in frames:
+                    for sel in LEAVE_CALL_SELECTORS:
+                        try:
+                            loc = fr.locator(sel).first
+                            if loc.count() > 0 and loc.is_visible():
+                                box = loc.bounding_box()
+                                if box and box["width"] >= 12 and box["height"] >= 12:
+                                    _mouse_click_xy(p, box["x"] + box["width"] / 2.0, box["y"] + box["height"] / 2.0)
+                                else:
+                                    loc.click(timeout=1500, force=True)
+                                clicked_once = True
+                                detail = "sel:" + sel[:30]
+                                time.sleep(0.8)
+                                if p.is_closed() or (not _is_gc(p)):
+                                    hung_up = True
+                                    method = "mouse_selector"
+                                    break
+                                try:
+                                    cf = p.evaluate(js_confirm)
+                                    if cf:
+                                        _mouse_click_xy(p, cf["x"], cf["y"])
+                                        time.sleep(0.6)
+                                    if p.is_closed() or p.evaluate(js_ended) or not p.evaluate(js_find):
+                                        hung_up = True
+                                        method = "mouse_selector"
+                                        break
+                                except Exception:
+                                    pass
+                        except Exception:
+                            continue
+                    if hung_up:
+                        break
+        if not hung_up and _is_gc(p):
+            try:
+                alive = [x for x in list(ctx.pages) if not x.is_closed()]
+                if len(alive) > 1 and (force or clicked_once or len(call_pages) >= 1):
+                    p.close()
+                    closed_tabs += 1
+                    hung_up = True
+                    method = "mouse_then_tab_close" if clicked_once else "tab_close_fallback"
+                    if not detail:
+                        detail = "closed_call_tab"
+            except Exception as ex:
+                detail = "close_err:" + str(ex)[:50]
+    if not hung_up and not detail:
+        detail = "tabs=" + str([str(getattr(x, "url", ""))[:60] for x in pages])
     return {
         "ok": hung_up,
         "hung_up": hung_up,
         "method": method,
         "detail": detail,
-        "tabs_checked": len(pages),
+        "closed_tabs": closed_tabs,
     }
 
 
@@ -933,6 +1251,7 @@ def open_messenger_browser(display: str = ":99"):
                 "--disable-dev-shm-usage",
                 "--use-fake-ui-for-media-stream",
                 "--autoplay-policy=no-user-gesture-required",
+                "--disable-features=WebRtcAllowInputVolumeAdjustment",
                 "--disable-blink-features=AutomationControlled",
                 "--disable-background-timer-throttling",
                 "--disable-renderer-backgrounding",
@@ -978,8 +1297,8 @@ def open_messenger_browser(display: str = ":99"):
 
 
 def cli_hangup(force: bool = False) -> dict:
-    if send_daemon({"cmd": "ping"}, timeout=0.5).get("ok"):
-        send_daemon({"cmd": "stop"}, timeout=1.5)
+    if send_daemon({"cmd": "ping"}, timeout=28.0).get("ok"):
+        send_daemon({"cmd": "stop"}, timeout=28.0)
     if not is_browser_running():
         return {"ok": False, "hung_up": False, "audio_stopped": True, "error": "Browser is not running"}
 
@@ -1043,6 +1362,7 @@ def main():
                 "mainVol": st["mainVol"],
                 "bgVol": st["bgVol"],
                 "eco": st["eco"],
+                "jam": st.get("jam", 1),
                 "hasMain": os.path.exists(MAIN_RAW),
                 "hasBg": os.path.exists(BG_RAW),
                 "browserRunning": is_browser_running(),
@@ -1089,7 +1409,7 @@ def main():
             sys.exit(1)
         return
 
-    if action in ("vol", "bgvol", "eco"):
+    if action in ("vol", "bgvol", "eco", "jam"):
         if len(sys.argv) < 3:
             print(json.dumps({"ok": False, "error": f"Missing value for {action}"}))
             sys.exit(1)
@@ -1107,7 +1427,14 @@ def main():
             elif action == "bgvol":
                 st["bgVol"] = max(0, min(MAX_VOL, val))
             else:
-                st["eco"] = max(1, min(MAX_ECO, val))
+                if action == "jam":
+                    st["jam"] = max(1, min(MAX_ECO, val))
+                    if st["jam"] > 1:
+                        st["eco"] = 1
+                else:
+                    st["eco"] = max(1, min(MAX_ECO, val))
+                    if st["eco"] > 1:
+                        st["jam"] = 1
             save_state(st)
             print(json.dumps({"ok": True, "running": False, **st}))
         return

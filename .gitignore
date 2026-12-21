@@ -45,3 +45,13 @@ call_audio_state.json
 tmp_call_*
 *.pid
 *.log
+
+account.txt
+node_modules/
+database/data/*.sqlite
+messenger_browser_profile/
+*.wav
+*.ogg
+*.pid
+*.bak*
+patch_v2.py
