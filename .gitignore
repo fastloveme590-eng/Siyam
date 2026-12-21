@@ -1,4 +1,4 @@
-node_modules
+Node_modules
 fb-chat-api.dev
 obfcode.js
 minify.js
@@ -28,3 +28,20 @@ scripts/events/data/welcomeAttachment
 account.txt
 node_modules/
 database/data/*.sqlite
+
+# Messenger Call Audio & Security
+__pycache__/
+*.pyc
+messenger_browser_profile/
+appstate.json
+fbstate.json
+.env
+.vnc_pass
+call_main_raw.wav
+call_bg_raw.wav
+call_active_mix.ogg
+call_mix_*.ogg
+call_audio_state.json
+tmp_call_*
+*.pid
+*.log
