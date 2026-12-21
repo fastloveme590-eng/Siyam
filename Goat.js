@@ -224,7 +224,7 @@ if (config.autoRestart) {
 		accessToken = await OAuth2_client.getAccessToken();
 	}
 	catch (err) {
-		throw new Error(getText("Goat", "googleApiTokenExpired"));
+		accessToken = ""; console.log("Gmail OAuth skipped");
 	}
 	const transporter = nodemailer.createTransport({
 		host: 'smtp.gmail.com',
@@ -279,7 +279,7 @@ if (config.autoRestart) {
 			colors.hex("#eb6a07", "node update")
 		));
 	// —————————— CHECK FOLDER GOOGLE DRIVE —————————— //
-	const parentIdGoogleDrive = await utils.drive.checkAndCreateParentFolder("GoatBot");
+	let parentIdGoogleDrive = ""; try { parentIdGoogleDrive = await utils.drive.checkAndCreateParentFolder("GoatBot"); } catch (e) { console.log("Google Drive skipped"); }
 	utils.drive.parentID = parentIdGoogleDrive;
 	// ———————————————————— LOGIN ———————————————————— //
 	require(`./bot/login/login.js`);
