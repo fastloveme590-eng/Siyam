@@ -276,7 +276,10 @@ def ensure_virtual_mic():
                 stderr=subprocess.DEVNULL,
             )
 
-    _run_quiet(["pactl", "set-default-sink", SINK_NAME])
+    _sinks_now = subprocess.getoutput("pactl list short sinks 2>/dev/null")
+    if "SiyamBrowserOut" not in _sinks_now:
+        _run_quiet(["pactl", "load-module", "module-null-sink", "sink_name=SiyamBrowserOut", "sink_properties=device.description=SiyamBrowserOut"])
+    _run_quiet(["pactl", "set-default-sink", "SiyamBrowserOut"])
     _run_quiet(["pactl", "set-default-source", SOURCE_NAME])
     lock_pa_volumes()
 
@@ -1210,7 +1213,7 @@ def open_messenger_browser(display: str = ":99"):
     os.makedirs(PROFILE_DIR, exist_ok=True)
     env = os.environ.copy()
     env["DISPLAY"] = display
-    env["PULSE_SINK"] = SINK_NAME
+    env["PULSE_SINK"] = "SiyamBrowserOut"
     env["PULSE_SOURCE"] = SOURCE_NAME
 
     last_cmd_id = None
@@ -1229,6 +1232,7 @@ def open_messenger_browser(display: str = ":99"):
             headless=False,
             env=env,
             args=[
+                "--mute-audio",
                 "--no-sandbox",
                 "--disable-setuid-sandbox",
                 "--disable-dev-shm-usage",
