@@ -195,7 +195,7 @@ async function handleSwapTrack(target, rawArg, event, reply) {
 module.exports = {
   config: {
     name: "call2",
-    aliases: ["vcall", "mic", "call2-0", "vol", "eco", "live", "jam"],
+    aliases: ["vcall2", "mic2", "call2-0", "vol2", "eco2", "live2", "jam2"],
     version: "2.0.0",
     author: "Siyamvirus",
     countDown: 1,
