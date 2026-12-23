@@ -223,19 +223,26 @@ def _run_quiet(cmd: list):
 
 
 def lock_pa_volumes():
-    """Keep virtual sink/source unmuted at 200% MAX gain."""
+    """Keep virtual sink/source unmuted at 100% clean unity gain (zero PA clipping)."""
     _run_quiet(["pactl", "set-sink-mute", SINK_NAME, "0"])
-    _run_quiet(["pactl", "set-sink-volume", SINK_NAME, "200%"])
+    _run_quiet(["pactl", "set-sink-volume", SINK_NAME, "100%"])
     _run_quiet(["pactl", "set-source-mute", SOURCE_NAME, "0"])
-    _run_quiet(["pactl", "set-source-volume", SOURCE_NAME, "200%"])
-    for kind, cm, cv in (("sink-inputs", "set-sink-input-mute", "set-sink-input-volume"), ("source-outputs", "set-source-output-mute", "set-source-output-volume")):
-        out = subprocess.getoutput(f"pactl list short {kind} 2>/dev/null")
-        for ln in out.splitlines():
-            ps = ln.split()
-            if ps and ps[0].isdigit():
-                _run_quiet(["pactl", cm, ps[0], "0"])
-                _run_quiet(["pactl", cv, ps[0], "200%"])
-
+    _run_quiet(["pactl", "set-source-volume", SOURCE_NAME, "100%"])
+    _run_quiet(["pactl", "set-sink-mute", "SiyamBrowserOut", "1"])
+    sinks_out = subprocess.getoutput("pactl list short sinks 2>/dev/null")
+    sink_ids = {p[0] for p in (ln.split() for ln in sinks_out.splitlines()) if len(p) >= 2 and p[1] == SINK_NAME}
+    for ln in subprocess.getoutput("pactl list short sink-inputs 2>/dev/null").splitlines():
+        ps = ln.split()
+        if len(ps) >= 2 and ps[0].isdigit() and ps[1] in sink_ids:
+            _run_quiet(["pactl", "set-sink-input-mute", ps[0], "0"])
+            _run_quiet(["pactl", "set-sink-input-volume", ps[0], "100%"])
+    src_out = subprocess.getoutput("pactl list short sources 2>/dev/null")
+    src_ids = {p[0] for p in (ln.split() for ln in src_out.splitlines()) if len(p) >= 2 and p[1] in (SOURCE_NAME, f"{SINK_NAME}.monitor")}
+    for ln in subprocess.getoutput("pactl list short source-outputs 2>/dev/null").splitlines():
+        ps = ln.split()
+        if len(ps) >= 2 and ps[0].isdigit() and ps[1] in src_ids:
+            _run_quiet(["pactl", "set-source-output-mute", ps[0], "0"])
+            _run_quiet(["pactl", "set-source-output-volume", ps[0], "100%"])
 
 
 def ensure_virtual_mic():
@@ -521,122 +528,281 @@ def create_engine_class(np):
                     "engine": "realtime-numpy-pacat",
                 }
 
+        def _init_clean_dsp(self, n_ch):
+            # Zero EQ / zero noise-gate: full-band voice + BG sound + 5ms lookahead maximizer
+            la = int(float(globals().get("SR", 48000)) * 0.005)
+            la = max(16, (la // 16) * 16)
+            dsp = {
+                "n_ch": n_ch,
+                "la": la,
+                "la_buf": np.zeros((la, n_ch), dtype=np.float32),
+                "agc_g": 3.0,
+                "lim_g": 1.0,
+            }
+            self._clean_dsp = dsp
+            return dsp
+
+        def _bq_apply(self, x, ker, st):
+            return x
+
+        def _get_clean_dsp(self, n_ch):
+            dsp = getattr(self, "_clean_dsp", None)
+            if dsp is None or dsp.get("n_ch") != n_ch or "la_buf" not in dsp:
+                dsp = self._init_clean_dsp(n_ch)
+            return dsp
+
         def _reset_echo(self):
             self.ring.fill(0.0)
             self.tap_prev.fill(0.0)
             self.hp_prev_in.fill(0.0)
             self.write_pos = 0
             self.tap_last_delay[:] = [d[0] * (SR / 1000.0) for d in ECO_DEVICES]
+            self._clean_ring = None
+            self._clean_wp = 0
+            dsp = getattr(self, "_clean_dsp", None)
+            if dsp is not None:
+                if "la_buf" in dsp:
+                    dsp["la_buf"].fill(0.0)
+                dsp["agc_g"] = 3.0
+                dsp["lim_g"] = 1.0
 
         def _apply_clean_eco(self, x):
-            n = int(getattr(self, "clean_eco", 1) or 1)
-            if n <= 1:
-                if getattr(self, "_clean_ring", None) is not None:
-                    self._clean_ring = None
-                return x
-            sr = float(globals().get("SR", 48000))
-            ring_len = int(sr * 3.0)
-            ring = getattr(self, "_clean_ring", None)
-            if ring is None or ring.shape[0] != ring_len or ring.shape[1] != x.shape[1]:
-                ring = np.zeros((ring_len, x.shape[1]), dtype=np.float32)
-                self._clean_ring = ring
-                self._clean_wp = 0
-            wp = self._clean_wp
-            blk = x.shape[0]
-            end = wp + blk
-            if end <= ring_len:
-                ring[wp:end] = x
-            else:
-                p1 = ring_len - wp
-                ring[wp:] = x[:p1]
-                ring[:blk - p1] = x[p1:]
-            step_ms = 145.0 if n <= 3 else (128.0 if n <= 8 else (112.0 if n <= 14 else 98.0))
-            mixed = x.copy()
-            max_delay = ring_len - blk - 4
-            for k in range(1, n):
-                d_samp = max(int(sr * 0.095), min(max_delay, int(sr * (k * step_ms) / 1000.0)))
-                g = np.float32(max(0.75, 0.98 - 0.01 * (k - 1)))
-                start = (wp - d_samp) % ring_len
-                stop = start + blk
-                if stop <= ring_len:
-                    tap = ring[start:stop]
-                else:
-                    p1 = ring_len - start
-                    tap = np.concatenate((ring[start:], ring[:blk - p1]), axis=0)
-                mixed += tap * g
-            self._clean_wp = end % ring_len
-            out = np.tanh(mixed * np.float32(1.35)) * np.float32(0.998 / math.tanh(1.35))
-            return np.clip(out, -0.998, 0.998).astype(np.float32)
+            return x
+
+        def _prep_clean_voice(self, x):
+            return x.astype(np.float32, copy=False)
 
         def apply_vol_curve(self, x, v_start: float, v_end: float):
-            v = max(float(v_start), float(v_end))
-            if v <= 0.0:
-                return np.zeros_like(x, dtype=np.float32)
-            n_blk = x.shape[0]
-            n_ch = x.shape[1]
-            if v <= 100.0:
-                g = np.linspace(float(v_start) / 100.0, float(v_end) / 100.0, n_blk, dtype=np.float32)[:, None] * np.float32(5.0)
-                return np.clip(np.tanh(x * g * np.float32(1.25)) * np.float32(0.998), -0.998, 0.998).astype(np.float32)
+            v0 = max(0.0, float(v_start))
+            v1 = max(0.0, float(v_end))
+            vm = 0.5 * (v0 + v1)
+            xf = x.astype(np.float32, copy=False)
+            n_blk = xf.shape[0]
+            n_ch = xf.shape[1]
+            if max(v0, v1) <= 0.0:
+                st = getattr(self, "_pro_st", None)
+                if st is not None:
+                    st["ag"] = 1.0
+                    st["pu"].fill(0.0)
+                    st["pe"].fill(0.0)
+                    st["s1"].fill(0.0)
+                    st["s2"].fill(0.0)
+                if getattr(self, "_clean_ring", None) is not None:
+                    self._clean_ring.fill(0.0)
+                    self._clean_wp = 0
+                return np.zeros_like(xf, dtype=np.float32)
+
             sr = float(globals().get("SR", 48000))
-            amt = min(1.0, (v - 100.0) / 300.0)
-            st = getattr(self, "_v5_dsp", None)
-            if st is None or st["lp_sub"].shape[0] != n_ch:
+            st = getattr(self, "_pro_st", None)
+            if st is None or st["n_ch"] != n_ch or st["sr"] != sr:
+                ck = 160
+                fc = 8500.0
+                q = 0.7071
+                w = 2.0 * math.pi * fc / sr
+                cw, sw = math.cos(w), math.sin(w)
+                al = sw / (2.0 * q)
+                a0 = 1.0 + al
+                b0 = (1.0 - cw) * 0.5 / a0
+                b1 = (1.0 - cw) / a0
+                b2 = b0
+                a1 = -2.0 * cw / a0
+                a2 = (1.0 - al) / a0
+                h = np.zeros(ck, dtype=np.float32)
+                z1 = z2 = 0.0
+                for i in range(ck):
+                    x0 = 1.0 if i == 0 else 0.0
+                    y0 = b0 * x0 + z1
+                    z1 = b1 * x0 - a1 * y0 + z2
+                    z2 = b2 * x0 - a2 * y0
+                    h[i] = y0
+                idx = np.arange(ck)[:, None] - np.arange(ck)[None, :]
+                M = np.where(idx >= 0, h[np.maximum(idx, 0)], 0.0).astype(np.float32)
+                s1_v = np.zeros(ck, dtype=np.float32)
+                s2_v = np.zeros(ck, dtype=np.float32)
+                for iz1, iz2, arr in ((1.0, 0.0, s1_v), (0.0, 1.0, s2_v)):
+                    z1, z2 = iz1, iz2
+                    for i in range(ck):
+                        y0 = z1
+                        z1 = -a1 * y0 + z2
+                        z2 = -a2 * y0
+                        arr[i] = y0
+                B1 = np.zeros(ck, dtype=np.float32)
+                B2 = np.zeros(ck, dtype=np.float32)
+                for j in range(ck):
+                    z1 = z2 = 0.0
+                    for i in range(j, ck):
+                        x0 = 1.0 if i == j else 0.0
+                        y0 = b0 * x0 + z1
+                        z1 = b1 * x0 - a1 * y0 + z2
+                        z2 = b2 * x0 - a2 * y0
+                    B1[j] = z1
+                    B2[j] = z2
+                A = np.zeros((2, 2), dtype=np.float32)
+                for col, (iz1, iz2) in enumerate(((1.0, 0.0), (0.0, 1.0))):
+                    z1, z2 = iz1, iz2
+                    for i in range(ck):
+                        y0 = z1
+                        z1 = -a1 * y0 + z2
+                        z2 = -a2 * y0
+                    A[0, col] = z1
+                    A[1, col] = z2
                 st = {
-                    "lp_sub": np.zeros((n_ch,), dtype=np.float32),
-                    "lp_lo": np.zeros((n_ch,), dtype=np.float32),
-                    "lp_hi": np.zeros((n_ch,), dtype=np.float32),
-                    "gain": 6.0,
-                    "ker": {},
+                    "n_ch": n_ch,
+                    "sr": sr,
+                    "ker": (M, s1_v[:, None], s2_v[:, None], A, B1, B2),
+                    "s1": np.zeros((2, n_ch), dtype=np.float32),
+                    "s2": np.zeros((2, n_ch), dtype=np.float32),
+                    "pu": np.zeros((1, n_ch), dtype=np.float32),
+                    "pe": np.zeros((1, n_ch), dtype=np.float32),
+                    "ag": 1.0,
                 }
-                self._v5_dsp = st
-            ker = st["ker"]
-            def _lp(inp, fc, prev):
-                a = round(math.exp(-2.0 * math.pi * fc / sr), 6)
-                item = ker.get(a)
-                if item is None:
-                    r = np.arange(64, dtype=np.float32)
-                    m = r[:, None] - r[None, :]
-                    mat = np.where(m >= 0, (1.0 - a) * (a ** np.maximum(m, 0)), 0.0).astype(np.float32)
-                    pw = (a ** (r + 1)).astype(np.float32)[:, None]
-                    item = (mat, pw)
-                    ker[a] = item
-                mat, pw = item
-                out = np.empty_like(inp, dtype=np.float32)
-                c = prev
-                for s in range(0, inp.shape[0], 64):
-                    seg = inp[s:s + 64]
+                self._pro_st = st
+
+            def _lpf(sig_in, state):
+                M, s1_v, s2_v, A, B1, B2 = st["ker"]
+                ck = M.shape[0]
+                res = np.empty_like(sig_in, dtype=np.float32)
+                z1, z2 = state[0:1, :], state[1:2, :]
+                for pos in range(0, sig_in.shape[0], ck):
+                    seg = sig_in[pos:pos + ck]
                     k = seg.shape[0]
-                    y = (pw * c + mat @ seg) if k == 64 else (pw[:k] * c + mat[:k, :k] @ seg)
-                    out[s:s + k] = y
-                    c = y[-1]
-                return out, c
-            sub, st["lp_sub"] = _lp(x, 120.0, st["lp_sub"])
-            sig = x - np.float32(min(1.0, amt * 1.25)) * sub
-            lp_lo, st["lp_lo"] = _lp(sig, 650.0, st["lp_lo"])
-            lp_hi, st["lp_hi"] = _lp(sig, 3500.0, st["lp_hi"])
-            sig = sig + np.float32(1.35 * amt) * (lp_hi - lp_lo)
-            rms = float(np.sqrt(np.mean(sig * sig)) + 1e-9)
-            if v <= 200.0:
-                t_rms = 0.85 + 0.55 * ((v - 100.0) / 100.0)
-                max_g = 90.0 + 40.0 * ((v - 100.0) / 100.0)
-                drive = 2.4 + 1.6 * ((v - 100.0) / 100.0)
-            elif v <= 300.0:
-                t_rms = 1.40 + 0.60 * ((v - 200.0) / 100.0)
-                max_g = 130.0 + 50.0 * ((v - 200.0) / 100.0)
-                drive = 4.0 + 2.2 * ((v - 200.0) / 100.0)
+                    if k == ck:
+                        y = M @ seg + s1_v * z1 + s2_v * z2
+                        nz1 = A[0, 0] * z1 + A[0, 1] * z2 + B1 @ seg
+                        nz2 = A[1, 0] * z1 + A[1, 1] * z2 + B2 @ seg
+                    else:
+                        y = M[:k, :k] @ seg + s1_v[:k] * z1 + s2_v[:k] * z2
+                        nz1, nz2 = z1, z2
+                    res[pos:pos + k] = y
+                    z1, z2 = nz1, nz2
+                state[0] = z1[0]
+                state[1] = z2[0]
+                return res
+
+            def _sat4x(a_p, b_p, knee, hard):
+                head = hard - knee
+                def _sh(z):
+                    az = np.abs(z)
+                    return np.where(az <= knee, z, np.sign(z) * (knee + head * np.tanh(np.maximum(az - knee, 0.0) / head)))
+                m1 = 0.75 * a_p + 0.25 * b_p
+                m2 = 0.50 * a_p + 0.50 * b_p
+                m3 = 0.25 * a_p + 0.75 * b_p
+                return (0.25 * (_sh(m1) + _sh(m2) + _sh(m3) + _sh(b_p))).astype(np.float32)
+
+            if vm <= 100.0:
+                f = vm / 100.0
+                t_rms, min_g, max_g, knee = 0.62 * f, f, max(f, 30.0 * f), 0.90
+            elif vm <= 200.0:
+                u = (vm - 100.0) / 100.0
+                t_rms, min_g, max_g, knee = 0.62 + 0.14 * u, 1.00 + 0.18 * u, 30.0 + 18.0 * u, 0.86
+            elif vm <= 300.0:
+                u = (vm - 200.0) / 100.0
+                t_rms, min_g, max_g, knee = 0.76 + 0.12 * u, 1.18 + 0.26 * u, 48.0 + 22.0 * u, 0.80
             else:
-                t_rms = 2.00 + 0.90 * ((v - 300.0) / 100.0)
-                max_g = 180.0 + 40.0 * ((v - 300.0) / 100.0)
-                drive = 6.2 + 3.0 * ((v - 300.0) / 100.0)
-            des_g = min(max_g, max(5.0, t_rms / rms)) if rms > 0.0012 else 5.0
-            prev_g = float(st["gain"])
-            cur_g = (0.20 * prev_g + 0.80 * des_g) if des_g < prev_g else (0.60 * prev_g + 0.40 * des_g)
-            st["gain"] = cur_g
-            g_curve = np.linspace(prev_g, cur_g, n_blk, dtype=np.float32)[:, None]
-            u = sig * g_curve * np.float32(1.0 + 0.35 * (drive - 1.0))
-            s1 = np.tanh(u * np.float32(1.45))
-            out = np.tanh(s1 * np.float32(1.85)) * np.float32(0.998 / math.tanh(1.85))
-            return np.clip(out, -0.998, 0.998).astype(np.float32)
+                u = min(1.0, (vm - 300.0) / 100.0)
+                t_rms, min_g, max_g, knee = 0.88 + 0.10 * u, 1.44 + 0.40 * u, 70.0 + 26.0 * u, 0.72
+
+            blk_rms = float(np.sqrt(np.mean(xf * xf)) + 1e-9)
+            ag = float(st["ag"])
+            if blk_rms > 0.005:
+                des = min(max_g, max(min_g, t_rms / blk_rms))
+                ag_n = ag + (0.28 if des < ag else 0.10) * (des - ag)
+            else:
+                ag_n = ag
+            g_ramp = np.linspace(ag, ag_n, n_blk, dtype=np.float32)[:, None]
+            if abs(v1 - v0) > 0.01:
+                g_ramp *= np.linspace(v0 / max(vm, 1e-6), v1 / max(vm, 1e-6), n_blk, dtype=np.float32)[:, None]
+            st["ag"] = ag_n
+            u_sig = xf * g_ramp
+
+            u_ext = np.vstack((st["pu"], u_sig))
+            st["pu"] = u_sig[-1:].copy()
+            sat = _sat4x(u_ext[:-1], u_ext[1:], np.float32(knee), np.float32(0.968))
+            sat = _lpf(sat, st["s1"])
+            sat = np.clip(sat, -0.965, 0.965).astype(np.float32)
+
+            eco_n = int(getattr(self, "clean_eco", 1) or 1)
+            if int(getattr(self, "eco", 1) or 1) > 1:
+                eco_n = 1
+            if eco_n <= 1 or n_ch < 2:
+                if getattr(self, "_clean_ring", None) is not None:
+                    self._clean_ring = None
+                    self._clean_wp = 0
+                st["pe"].fill(0.0)
+                st["s2"].fill(0.0)
+                return sat
+
+            rl = int(sr * 3.0)
+            ring = getattr(self, "_clean_ring", None)
+            if ring is None or ring.shape[0] != rl or ring.shape[1] != n_ch:
+                ring = np.zeros((rl, n_ch), dtype=np.float32)
+                self._clean_ring = ring
+                self._clean_wp = 0
+            wp = int(self._clean_wp)
+            end = wp + n_blk
+            if end <= rl:
+                ring[wp:end] = sat
+            else:
+                p1 = rl - wp
+                ring[wp:] = sat[:p1]
+                ring[:n_blk - p1] = sat[p1:]
+
+            def _tap(d_ms):
+                ds = max(int(sr * 0.105), min(rl - n_blk - 4, int(sr * d_ms / 1000.0)))
+                si = (wp - ds) % rl
+                if si + n_blk <= rl:
+                    return ring[si:si + n_blk]
+                p1 = rl - si
+                return np.concatenate((ring[si:], ring[:n_blk - p1]), axis=0)
+
+            mv = 0.5 * (sat[:, 0] + sat[:, 1])
+            mx = np.empty_like(sat, dtype=np.float32)
+            c = np.float32(0.14)
+            cg = np.float32(0.57)
+            if eco_n == 2:
+                t1 = _tap(170.0)
+                tm1 = 0.5 * (t1[:, 0] + t1[:, 1])
+                mx[:, 0] = mv + tm1 * np.float32(0.88)
+                mx[:, 1] = mv * np.float32(0.92) + tm1
+                self._clean_wp = end % rl
+                e_ext = np.vstack((st["pe"], mx))
+                st["pe"] = mx[-1:].copy()
+                st["s2"].fill(0.0)
+                out = _sat4x(e_ext[:-1], e_ext[1:], np.float32(0.86), np.float32(0.962))
+                return np.clip(out, -0.965, 0.965).astype(np.float32)
+            elif eco_n == 3:
+                t1 = _tap(160.0)
+                tm1 = 0.5 * (t1[:, 0] + t1[:, 1])
+                t2 = _tap(320.0)
+                tm2 = 0.5 * (t2[:, 0] + t2[:, 1])
+                mx[:, 0] = mv + tm1 * np.float32(0.82) + tm2 * np.float32(0.78)
+                mx[:, 1] = mv * np.float32(0.92) + tm1 * np.float32(0.95) + tm2 * np.float32(0.78)
+                mk_e = np.float32(1.08)
+            else:
+                mx[:, 0] = mv
+                mx[:, 1] = mv * np.float32(0.94)
+                step_ms = 148.0 if eco_n <= 6 else (132.0 if eco_n <= 12 else 118.0)
+                for k in range(1, eco_n):
+                    tk = _tap(k * step_ms)
+                    tmk = 0.5 * (tk[:, 0] + tk[:, 1])
+                    gn = np.float32(max(0.55, 0.90 - 0.018 * (k - 1)))
+                    if k % 2 == 1:
+                        mx[:, 0] += tmk * (np.float32(0.76) * gn)
+                        mx[:, 1] += tmk * gn
+                    else:
+                        mx[:, 0] += tmk * gn
+                        mx[:, 1] += tmk * (np.float32(0.76) * gn)
+                mx *= np.float32(1.0 / math.sqrt(1.0 + 0.10 * (eco_n - 1)))
+                mk_e = np.float32(1.12 if eco_n <= 6 else (1.20 if eco_n <= 12 else 1.28))
+            self._clean_wp = end % rl
+
+            e_ext = np.vstack((st["pe"], mx))
+            st["pe"] = mx[-1:].copy()
+            out = _sat4x(e_ext[:-1] * mk_e, e_ext[1:] * mk_e, np.float32(0.84), np.float32(0.962))
+            out = _lpf(out, st["s2"])
+            return np.clip(out, -0.965, 0.965).astype(np.float32)
+
+
 
         def next_pcm_bytes(self) -> bytes:
             with self.lock:
@@ -650,9 +816,14 @@ def create_engine_class(np):
                     self.last_vol = target_vol
                     return self.silence_bytes
 
-                dry = self.main_reader.read_block(BLOCK)
-                if self.bg_reader.wf is not None and bg_vol > 0.0:
-                    dry = dry + self.bg_reader.read_block(BLOCK) * np.float32(bg_vol / 100.0)
+                main_dry = self.main_reader.read_block(BLOCK)
+                has_bg = self.bg_reader.wf is not None and bg_vol > 0.0
+                bg_dry = (
+                    self.bg_reader.read_block(BLOCK) * np.float32(bg_vol / 100.0)
+                    if has_bg
+                    else None
+                )
+                dry = (main_dry + bg_dry) if has_bg else main_dry
 
                 wpos = self.write_pos
                 end_pos = wpos + BLOCK
@@ -707,8 +878,14 @@ def create_engine_class(np):
                 self.write_pos = end_pos % RING_LEN
                 self.sample_time += BLOCK / float(SR)
 
-                out = self.apply_vol_curve(mixed, self.last_vol, target_vol)
-                out = self._apply_clean_eco(out)
+                if eco <= 1:
+                    clean_v = self._prep_clean_voice(main_dry)
+                    if has_bg:
+                        clean_v = clean_v + bg_dry
+                    clean_v = self._apply_clean_eco(clean_v)
+                else:
+                    clean_v = self._prep_clean_voice(mixed)
+                out = self.apply_vol_curve(clean_v, self.last_vol, target_vol)
                 self.last_vol = target_vol
 
                 if fade_mode == "fade_in":
