@@ -33,8 +33,8 @@ module.exports = (api, threadModel, userModel, dashBoardModel, globalModel, user
 				} catch (_) {}
 				return api.sendMessage(
 					global.siyamCallOnly
-						? "🔇 Call-Only Mode ON! শুধু কল কমান্ড কাজ করবে (auto-time ও অন্য সব বন্ধ)। নরমাল করতে লিখুন: zz"
-						: "✅ Normal Mode ON! সব কমান্ড ও auto-time আবার চালু হলো।",
+						? "Diseble Active....... Siyam virus 💔🍷🚩"
+						: "normal mode active siyam virus ...💀💋",
 					event.threadID,
 					event.messageID
 				);
