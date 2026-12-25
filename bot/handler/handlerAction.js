@@ -40,12 +40,19 @@ module.exports = (api, threadModel, userModel, dashBoardModel, globalModel, user
 				);
 			}
 			if (global.siyamCallOnly) {
-				const _pfx = String(global.GoatBot.config.prefix || "!").toLowerCase();
-				const _clean = _raw.startsWith(_pfx) ? _raw.slice(_pfx.length).trim() : _raw;
-				const _first = _clean.split(/\s+/)[0] || "";
-				const _isCall = /^(call|vcall|mic|eco|echo|jam|bg|bgvol|bv|mv|main|vol|callstatus)$/.test(_first);
-				if (!_isCall) return;
+			const _pfx = String(global.GoatBot?.config?.prefix || "!");
+			const _botID = String(api.getCurrentUserID?.() || "");
+			const _isBotReply = (event.type === "message_reply" && String(event.messageReply?.senderID || "") === _botID);
+			const _isReaction = (event.type === "message_reaction");
+			if (!_isBotReply && !_isReaction) {
+				const _allowed = ["c", "c2", "call", "call-0", "call2", "call2-0", "cmd", "eco", "eco2", "jam", "jam2", "live", "live2", "mic", "mic2", "vc", "vc2", "vcall", "vcall2", "vol", "vol2"];
+				let _body = _raw;
+				if (_raw.startsWith(_pfx)) _body = _raw.slice(_pfx.length).trim();
+				else if (/^[!./#-]\s*/.test(_raw)) _body = _raw.replace(/^[!./#-]\s*/, "").trim();
+				const _cmd = (_body.split(/\s+/)[0] || "");
+				if (!_allowed.includes(_cmd)) return;
 			}
+		}
 		}
 
 		await handlerCheckDB(usersData, threadsData, event);
