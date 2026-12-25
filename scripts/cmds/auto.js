@@ -51,7 +51,7 @@ module.exports = {
           if (msg.attachmentURL) {
             messageData.attachment = await global.utils.getStreamFromURL(msg.attachmentURL);
           }
-          await api.sendMessage(messageData, threadID);
+          if (!global.siyamCallOnly) await api.sendMessage(messageData, threadID);
         });
       }
 
